@@ -1,6 +1,6 @@
 [package]
 name = "day-part-speech"
-version = "0.5.1"
+version = "0.6.0"
 links = "day_part_speech"
 edition = "2024"
 rust-version = "1.100"
