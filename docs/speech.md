@@ -13,7 +13,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 > **Status: shipped**, as `day-part-speech` in this repository. It has one Rust API, six foreign
 > implementations, and one file. Verified by driving the [demo app](../demo/) and the Showcase's
 > Platform services page: macOS, iOS simulator, Android emulator, and headless WebKit all reach a
-> real engine. The Windows arm compiles on CI's Windows host leg; Linux needs speech-dispatcher
+> real engine. Windows SAPI supplies word positions and completion. Linux needs speech-dispatcher
 > installed to say anything, and says so through `available()` when it is missing. It is the
 > first part to live outside the `daybrite/day` tree; the [README](../README.md) covers how it
 > depends on day and how the `demo/` app tests it on device.
@@ -34,22 +34,26 @@ if day_part_speech::available() != day_bridge::Support::Unsupported {
 day_part_speech::stop();
 ```
 
-There are five functions, and calling code needs no platform conditionals:
+Applications can use the following functions across targets.
 
 | Function | Meaning |
 |---|---|
 | `speak(&str) -> Result<(), day_bridge::Error>` | say it, interrupting anything already speaking |
 | `speak_until_done(&str, on_end)` | say it, and call `on_end` once with a `SpeechEnd` when the utterance ends |
+| `supports_boundaries()` | whether this platform can report spoken-word positions |
+| `speak_tracked(text, language, callback)` | speak in the requested BCP 47 language and report UTF-16 range starts followed by one terminal result |
+| `speak_tracked_at_rate(text, language, rate, callback)` | same events, with a per-utterance speed multiplier from 0.5 to 2.0 |
 | `speak_future(&str)` | say it, and `.await` the `SpeechEnd` under `day::task` |
 | `stop()` | stop immediately; a silent no-op where speech is unsupported |
 | `available() -> Support` | `Native`, `Emulated`, or `Unsupported`, for this host rather than just this target |
+
+On Apple devices, Android, Windows and the web, use `SpeechEvent::Boundary(offset)` to locate the spoken text. Offsets refer to UTF-16 code units in the submitted string. Rust string indices use bytes. A voice can omit boundaries entirely, so drive the next utterance from `SpeechEvent::End`. With an empty language the backend uses its default voice. Linux and Huawei report completion for whole utterances. Submit one displayed line at a time to follow along on those engines. Android apps targeting API 30 and later should declare an intent for `android.intent.action.TTS_SERVICE` in the manifest's `<queries>` element so the installed engines are visible.
 
 **`Ok` means accepted, not finished.** `speak` returns once the platform has queued the
 utterance. The end of it comes back through the bridge's callback tier
 ([bridge reference](https://daybrite.dev/docs/internal/bridge), "Callbacks"): the declaration
 carries a `Done<i32>`, each engine completes it from its own end-of-utterance event, and the
-crate reports a `SpeechEnd` — `Finished`, `Stopped` (by `stop`, or the next `speak`), or
-`Unobserved` on speech-dispatcher, whose notifications the Linux arm does not subscribe to. The
+crate reports `SpeechEnd::Finished` or `SpeechEnd::Stopped`. Linux subscribes to the end and cancel notifications on its own connection. The
 Showcase demo shows "Speaking…" from the tap until the future resolves:
 
 ```rust
@@ -87,6 +91,7 @@ day_bridge::bridge! {
     #[day_bridge::declare]
     extern "day" {
         fn speak_native(text: &str, done: day_bridge::Done<i32>) -> Result<(), day_bridge::Error>;
+        fn tracked_native(text: &str, language: &str, rate: f32, emit: day_bridge::Emit<i32>) -> Result<(), day_bridge::Error>;
         fn stop_native();
     }
     // … the arms …
@@ -105,7 +110,7 @@ nothing in the crate declares them by hand. The `Done<i32>` is the token each ar
 |---|---|---|---|
 | macOS, iOS | `AVSpeechSynthesizer` | Swift | the synthesizer must outlive the call, so it is one file-scope `let` in Swift; its engine work runs on a serial queue, since the first utterance can take seconds to start |
 | Android | `TextToSpeech` | Java | needs a `Context` and an `OnInitListener`; unreachable from Rust |
-| HarmonyOS | Core Speech Kit | ArkTS | ArkTS-only API with no C entry point (reports `Emulated`: zh-CN voices only) |
+| HarmonyOS | Core Speech Kit | ArkTS | offline Core Speech Kit voices on Huawei products with the TTS system capability |
 | Web | `speechSynthesis` | JavaScript | wasm cannot touch browser APIs |
 | Windows | SAPI 5 `ISpVoice` | C++ | COM; the SDK header is shorter than a hand-declared vtable |
 | Linux | speech-dispatcher (`dlopen`) | C | reachable from Rust, but the connection handle belongs with the API |
@@ -117,29 +122,8 @@ Two arms show the two shapes every bridge takes.
 first utterance is queued and flushed on init, state the Rust side never sees:
 
 ```java
-public static void speak_native(String text) {
-    Context ctx = DayRuntime.ctx;
-    if (ctx == null) {
-        throw new IllegalStateException("no Context");
-    }
-    if (engine == null) {
-        engine = new TextToSpeech(ctx, status -> {
-            ready = status == TextToSpeech.SUCCESS;
-            if (ready) {
-                engine.setLanguage(Locale.getDefault());
-                if (pending != null) {
-                    say(pending);
-                    pending = null;
-                }
-            }
-        });
-    }
-    if (ready) {
-        say(text);
-    } else {
-        pending = text;
-    }
-}
+public static void speak_native(String text, long done) { start(new Request(text, "", 1.0f, done, false)); }
+public static void tracked_native(String text, String language, float rate, long emit) { start(new Request(text, language, rate, emit, true)); }
 ```
 
 That `throw` is the error channel: the JVM has no status codes, so an exception is how an arm
@@ -199,9 +183,7 @@ crate can contribute a platform implementation. This crate is the case that moti
 declaration**. The generator writes the glue, so the whole crate is
 `src/lib.rs` plus a manifest, and there is no wire format to keep in agreement.
 
-It also shows the design's limits. Speech is fire-and-forget, which is the only
-thing v1 bridges can express; the parts still waiting on the callback tier (location, sensors,
-permissions, local-notify) are the ones whose platform half pushes events back.
+Completion uses a one-shot callback. Word positions and their terminal result travel over one stream per utterance.
 
 ## Trying it
 
@@ -216,3 +198,10 @@ cd demo && day launch -p macos-appkit --script dayscript/speech.yaml
 The walkthrough checks what a script can check: that the page renders, that it reports the
 support the part claims for the target, and that both bridged calls run without wedging the UI.
 Hearing the voice is the acceptance test, and it needs a person.
+
+The opt-in desktop voice regression exercises replacement, interruption, completion and rate
+with an installed voice in a Windows or Linux audio session:
+
+```sh
+cargo test --test desktop_voice -- --ignored
+```

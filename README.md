@@ -11,7 +11,11 @@ Read text aloud with the platform’s speech engine.
 mobile controls, plus HTML controls on the web.
 
 Use a callback or future to observe completion, and stop speech explicitly when needed.
-Completion reporting and voice selection vary by platform.
+Use `speak_tracked_at_rate(text, language, rate, callback)` to choose the language
+and voice speed (0.5 to 2.0, with 1.0 for normal speed). `speak_tracked` uses 1.0.
+Apple, Android, Windows SAPI and Web Speech can report UTF-16 word positions.
+Linux Speech Dispatcher and Huawei Core Speech Kit report completion and interruption.
+OpenHarmony builds without Core Speech Kit report `Unsupported`.
 
 ## Use
 

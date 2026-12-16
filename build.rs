@@ -8,5 +8,7 @@
 //! `day build` reads to emit each foreign arm's adapter. Runs on any host, with no Swift, Kotlin,
 //! ArkTS, or C toolchain required; those are needed only by the targets that use them.
 fn main() {
+    println!("cargo::metadata=boundaries=1");
+    println!("cargo::metadata=rate=1");
     day_build::bridge::generate().expect("day-build: bridge codegen");
 }

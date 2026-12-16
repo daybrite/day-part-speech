@@ -7,11 +7,18 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 ## Unreleased
 
+- Added `speak_tracked` and `supports_boundaries` for language-aware synthesis and native
+  UTF-16 text positions on Apple platforms, Android, Windows and the web. A voice can omit timing
+  events. The terminal callback still reports completion, interruption or failure.
+
+- Added `speak_tracked_at_rate` for per-utterance speed. Linux subscribes to Dispatcher
+  end/cancel notifications. Windows isolates events from an interrupted voice, whose
+  stream numbers SAPI can reuse. Huawei cancels queued requests during engine startup.
 - New: `speak_until_done` and `speak_future` report when an utterance ends, through the bridge's
   callback tier (day's `docs/bridge.md` "Callbacks"). `speak_native` now carries a
   `day_bridge::Done<i32>`; every arm completes it from its engine's own end-of-utterance event
   (`AVSpeechSynthesizerDelegate`, `UtteranceProgressListener`, SAPI's end-of-stream event,
-  `SpeechSynthesisUtterance.onend`), and the Linux arm reports `SpeechEnd::Unobserved`.
+  `SpeechSynthesisUtterance.onend` and Speech Dispatcher notifications).
 - Changed: `stop` answers a pending `speak_future` with `SpeechEnd::Stopped`, on Apple even when
   the utterance had not started yet.
 - Changed: the HarmonyOS arm is reached for the first time — the bridge gained its ArkTS half —

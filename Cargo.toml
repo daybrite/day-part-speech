@@ -1,6 +1,7 @@
 [package]
 name = "day-part-speech"
 version = "0.5.1"
+links = "day_part_speech"
 edition = "2024"
 rust-version = "1.100"
 description = "Text to speech for Day apps through each platform's own engine"

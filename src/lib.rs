@@ -32,8 +32,7 @@ pub enum SpeechEnd {
     Finished,
     /// [`stop`] or a later [`speak`] interrupted it.
     Stopped,
-    /// The engine accepted the text but reports no end: speech-dispatcher on Linux, whose
-    /// notifications this arm does not subscribe to. Treat it as done at once.
+    /// The engine accepted the utterance without observing its completion.
     Unobserved,
 }
 
@@ -114,6 +113,80 @@ pub fn speak_future(text: &str) -> impl Future<Output = Result<SpeechEnd, Error>
     }
 }
 
+/// A spoken word's starting UTF-16 offset, or the terminal result of its utterance.
+/// Engines can omit boundaries, particularly for Android voices without timing data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeechEvent {
+    /// Start of a spoken range in UTF-16 code units from the start of the submitted text.
+    Boundary(u32),
+    /// Exactly one terminal event follows the boundaries, including on submission failure.
+    End(Result<SpeechEnd, Error>),
+}
+
+/// Whether this target can emit native word boundaries. Individual voices may omit them.
+#[must_use]
+pub const fn supports_boundaries() -> bool {
+    cfg!(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        target_arch = "wasm32"
+    ))
+}
+
+/// Speak one utterance in a BCP 47 language (empty for the system default). The
+/// callback runs on the engine thread and receives one terminal event. Calling
+/// [`stop`] or speaking again interrupts this utterance.
+///
+/// # Errors
+///
+/// Returns the engine's submission error or [`Error::Unsupported`]. The callback also
+/// receives the error, so callers using callbacks need only handle it there.
+pub fn speak_tracked(
+    text: &str,
+    language: &str,
+    notify: impl FnMut(SpeechEvent) + Send + 'static,
+) -> Result<(), Error> {
+    speak_tracked_at_rate(text, language, 1.0, notify)
+}
+
+/// Speak at a multiple of the normal voice speed. The supported range is 0.5–2.0.
+/// Engines approximate the multiplier using their own rate scales. An out-of-range
+/// finite value is clamped and a non-finite value uses normal speed.
+///
+/// # Errors
+///
+/// Submission or engine failures follow the same callback contract as [`speak_tracked`].
+pub fn speak_tracked_at_rate(
+    text: &str,
+    language: &str,
+    rate: f32,
+    mut notify: impl FnMut(SpeechEvent) + Send + 'static,
+) -> Result<(), Error> {
+    if available() == Support::Unsupported {
+        notify(SpeechEvent::End(Err(Error::Unsupported)));
+        return Err(Error::Unsupported);
+    }
+    let mut end = SpeechEnd::Finished;
+    let rate = if rate.is_finite() {
+        rate.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    tracked_native_stream(text, language, rate, move |item| match item {
+        day_bridge::Item::Value(-1) => end = SpeechEnd::Stopped,
+        day_bridge::Item::Value(offset) => {
+            if let Ok(offset) = u32::try_from(offset) {
+                notify(SpeechEvent::Boundary(offset));
+            }
+        }
+        day_bridge::Item::End => notify(SpeechEvent::End(Ok(end))),
+        day_bridge::Item::Failed(error) => notify(SpeechEvent::End(Err(error))),
+    })
+    .map(|_| ())
+}
+
 /// Stop speaking immediately. Silent no-op where speech is unsupported. A pending
 /// [`speak_future`] resolves with [`SpeechEnd::Stopped`].
 pub fn stop() {
@@ -142,6 +215,7 @@ day_bridge::bridge! {
         /// Start speaking. `Ok` means accepted; `done` is completed once, when the utterance ends,
         /// with `1` (finished), `0` (stopped) or `2` (the engine reports no end).
         fn speak_native(text: &str, done: day_bridge::Done<i32>) -> Result<(), day_bridge::Error>;
+        fn tracked_native(text: &str, language: &str, rate: f32, emit: day_bridge::Emit<i32>) -> Result<(), day_bridge::Error>;
         fn stop_native();
         /// Whether this host can reach a speech engine at all. `Ok` means [`available`] may report
         /// what the arm claims; an `Err` demotes it to `Unsupported`.
@@ -157,79 +231,175 @@ day_bridge::bridge! {
     // exists for (the bridge reference, "Linking"). The arm keeps the connection handle in the
     // language that owns it, which is why it is C rather than Rust.
     //
-    // speech-dispatcher's end-of-message notifications are callback fields inside its connection
-    // struct, whose layout this arm would have to restate to set them, so it does not, and
-    // completes every utterance as `Unobserved` (2) the moment the daemon accepts it.
+    // Plain text gets message end/cancel notifications. Stanza can advance one line at a time.
     #[day_bridge::impl(c, platforms = [linux])]
     c!(
         prelude = r#"
             #include <dlfcn.h>
+            #include <errno.h>
+            #include <fcntl.h>
+            #include <pthread.h>
+            #include <string.h>
+            #include <unistd.h>
             #include <stddef.h>
         "#,
         body = r#"
-            /* speech-dispatcher's declarations, so the arm compiles with no headers
-               installed: it never includes libspeechd.h and never links against it. */
-            typedef struct SPDConnection SPDConnection;
-            typedef enum { SPD_MODE_SINGLE = 0, SPD_MODE_THREADED = 1 } SPDConnectionMode;
-            typedef enum { SPD_IMPORTANT = 1, SPD_MESSAGE = 3 } SPDPriority;
+            /* libspeechd.so.2 exposes these three callbacks at the start of its public
+               connection structure. Only its owner allocates or frees the structure. */
+            typedef void (*SpeechCallback)(size_t, size_t, int);
+            typedef struct { SpeechCallback begin, end, cancel; } SpeechConnection;
+            enum { Threaded = 1, TextPriority = 3, NotifyEnd = 2, NotifyCancel = 8 };
 
-            typedef SPDConnection* (*day_spd_open_fn)(const char*, const char*, const char*,
-                                                      SPDConnectionMode);
-            typedef int (*day_spd_say_fn)(SPDConnection*, SPDPriority, const char*);
-            typedef int (*day_spd_stop_fn)(SPDConnection*);
+            static SpeechConnection* (*spd_open_voice)(const char*, const char*, const char*, int);
+            static void (*spd_close_voice)(SpeechConnection*);
+            static int (*spd_notify)(SpeechConnection*, int);
+            static int (*spd_say_text)(SpeechConnection*, int, const char*);
+            static int (*spd_cancel_voice)(SpeechConnection*);
+            static int (*spd_language)(SpeechConnection*, const char*);
+            static int (*spd_set_rate)(SpeechConnection*, int);
+            static int (*spd_get_rate)(SpeechConnection*);
+            static int baseline_rate;
+            static char* (*spd_default_language)(SpeechConnection*);
 
-            static day_spd_open_fn day_spd_open = NULL;
-            static day_spd_say_fn day_spd_say = NULL;
-            static day_spd_stop_fn day_spd_stop = NULL;
-            static SPDConnection* day_speech_conn = NULL;
-            static int day_speech_looked = 0;
+            typedef struct { uint64_t token; int tracked; } SpeechRequest;
+            typedef struct { size_t message; int finished; } SpeechNotice;
+            static SpeechConnection* connection;
+            static char* default_language;
+            static int notification_pipe[2];
+            static int message_id = -1;
+            static SpeechRequest active;
+            static pthread_mutex_t voice_lock = PTHREAD_MUTEX_INITIALIZER;
 
-            /* Resolve the library once. The soname first, then the -dev symlink, so a host with
-               only the runtime package still works. */
-            static int day_speech_load(void) {
-                if (day_speech_looked) {
-                    return day_spd_open != NULL;
+            static void finish_request(SpeechRequest request, int finished) {
+                if (!request.token) return;
+                if (request.tracked) {
+                    if (!finished) tracked_native_emit(request.token, -1);
+                    tracked_native_end(request.token);
+                } else {
+                    speak_native_complete(request.token, finished);
                 }
-                day_speech_looked = 1;
-                void* lib = dlopen("libspeechd.so.2", RTLD_LAZY);
-                if (lib == NULL) {
-                    lib = dlopen("libspeechd.so", RTLD_LAZY);
+            }
+
+            /* libspeechd delivers events on its own protocol reader. Calling back into
+               speech there can deadlock its next command. Deliver from a separate thread. */
+            static void post_notice(size_t id, int finished) {
+                SpeechNotice notice = { id, finished };
+                while (write(notification_pipe[1], &notice, sizeof(notice)) < 0 && errno == EINTR) {}
+            }
+            static void speech_end(size_t id, size_t client, int type) { post_notice(id, 1); }
+            static void speech_cancel(size_t id, size_t client, int type) { post_notice(id, 0); }
+
+            static void* deliver_notices(void* unused) {
+                SpeechNotice notice;
+                for (;;) {
+                    ssize_t count = read(notification_pipe[0], &notice, sizeof(notice));
+                    if (count < 0 && errno == EINTR) continue;
+                    if (count != sizeof(notice)) break;
+                    pthread_mutex_lock(&voice_lock);
+                    SpeechRequest ended = {0};
+                    if (message_id >= 0 && notice.message == (size_t)message_id) {
+                        ended = active;
+                        active.token = 0;
+                        message_id = -1;
+                    }
+                    pthread_mutex_unlock(&voice_lock);
+                    finish_request(ended, notice.finished);
                 }
-                if (lib == NULL) {
+                return NULL;
+            }
+
+            static void load_dispatcher(void) {
+                void* library = dlopen("libspeechd.so.2", RTLD_NOW | RTLD_LOCAL);
+                if (!library) return;
+                spd_open_voice = dlsym(library, "spd_open");
+                spd_close_voice = dlsym(library, "spd_close");
+                spd_notify = dlsym(library, "spd_set_notification_on");
+                spd_say_text = dlsym(library, "spd_say");
+                spd_cancel_voice = dlsym(library, "spd_cancel");
+                spd_language = dlsym(library, "spd_set_language");
+                spd_default_language = dlsym(library, "spd_get_language");
+                spd_set_rate = dlsym(library, "spd_set_voice_rate");
+                spd_get_rate = dlsym(library, "spd_get_voice_rate");
+                if (!spd_set_rate || !spd_get_rate || !spd_close_voice || !spd_notify || !spd_say_text || !spd_cancel_voice ||
+                    !spd_language || !spd_default_language) spd_open_voice = NULL;
+            }
+
+            /* Called under voice_lock. A failed connection can be retried on the next call. */
+            static int open_dispatcher(void) {
+                static pthread_once_t loaded = PTHREAD_ONCE_INIT;
+                pthread_once(&loaded, load_dispatcher);
+                if (connection) return 1;
+                if (!spd_open_voice) return 0;
+                SpeechConnection* conn = spd_open_voice("day", "speech", NULL, Threaded);
+                if (!conn) return 0;
+                conn->end = speech_end;
+                conn->cancel = speech_cancel;
+                pthread_t worker;
+                if (spd_notify(conn, NotifyEnd) < 0 || spd_notify(conn, NotifyCancel) < 0 ||
+                    pipe(notification_pipe) < 0) {
+                    spd_close_voice(conn);
                     return 0;
                 }
-                day_spd_open = (day_spd_open_fn) dlsym(lib, "spd_open");
-                day_spd_say = (day_spd_say_fn) dlsym(lib, "spd_say");
-                day_spd_stop = (day_spd_stop_fn) dlsym(lib, "spd_stop");
-                return day_spd_open != NULL && day_spd_say != NULL && day_spd_stop != NULL;
+                fcntl(notification_pipe[0], F_SETFD, FD_CLOEXEC);
+                fcntl(notification_pipe[1], F_SETFD, FD_CLOEXEC);
+                if (pthread_create(&worker, NULL, deliver_notices, NULL) != 0) {
+                    close(notification_pipe[0]);
+                    close(notification_pipe[1]);
+                    spd_close_voice(conn);
+                    return 0;
+                }
+                pthread_detach(worker);
+                default_language = spd_default_language(conn);
+                baseline_rate = spd_get_rate(conn);
+                if (baseline_rate < -100 || baseline_rate > 100) baseline_rate = 0;
+                connection = conn;
+                return 1;
             }
 
             int32_t engine_ready_native(void) {
-                return day_speech_load() ? 0 : 1;
+                pthread_mutex_lock(&voice_lock);
+                int ready = open_dispatcher();
+                pthread_mutex_unlock(&voice_lock);
+                return ready ? 0 : 1;
             }
 
+            static int32_t submit_speech(const char* text, const char* language, float rate, SpeechRequest next) {
+                pthread_mutex_lock(&voice_lock);
+                if (!open_dispatcher()) {
+                    pthread_mutex_unlock(&voice_lock);
+                    return 1;
+                }
+                SpeechRequest previous = active;
+                if (previous.token) spd_cancel_voice(connection);
+                const char* requested = *language ? language : default_language;
+                if (requested && requested[strspn(requested, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")] == '\0')
+                    spd_language(connection, requested);
+                int speed = baseline_rate + (int)((rate - 1.0f) * (rate < 1.0f ? 100 : 50));
+                if (speed < -100) speed = -100;
+                if (speed > 100) speed = 100;
+                message_id = spd_set_rate(connection, speed) < 0 ? -1 : spd_say_text(connection, TextPriority, text);
+                int accepted = message_id >= 0;
+                active = next;
+                if (!accepted) active.token = 0;
+                pthread_mutex_unlock(&voice_lock);
+                finish_request(previous, 0);
+                return accepted ? 0 : 1;
+            }
+
+            int32_t tracked_native(const char* text, const char* language, float rate, uint64_t emit) {
+                return submit_speech(text, language, rate, (SpeechRequest){emit, 1});
+            }
             int32_t speak_native(const char* text, uint64_t done) {
-                if (!day_speech_load()) {
-                    return 1;
-                }
-                if (day_speech_conn == NULL) {
-                    day_speech_conn = day_spd_open("day", "speech", NULL, SPD_MODE_SINGLE);
-                    if (day_speech_conn == NULL) {
-                        return 1;
-                    }
-                }
-                day_spd_stop(day_speech_conn);
-                if (day_spd_say(day_speech_conn, SPD_MESSAGE, text) < 0) {
-                    return 1;
-                }
-                speak_native_complete(done, 2);
-                return 0;
+                return submit_speech(text, "", 1.0f, (SpeechRequest){done, 0});
             }
-
             void stop_native(void) {
-                if (day_speech_conn != NULL) {
-                    day_spd_stop(day_speech_conn);
-                }
+                pthread_mutex_lock(&voice_lock);
+                SpeechRequest previous = active;
+                active.token = 0;
+                message_id = -1;
+                if (previous.token) spd_cancel_voice(connection);
+                pthread_mutex_unlock(&voice_lock);
+                finish_request(previous, 0);
             }
         "#,
     );
@@ -249,19 +419,31 @@ day_bridge::bridge! {
             #include <windows.h>
             #include <sapi.h>
             #include <sperror.h>
+            #include <cwchar>
+            #include <cmath>
+            #include <string>
         "#,
         body = r#"
             static ISpVoice* day_speech_voice = nullptr;
             /* The utterance still speaking: its SAPI stream number and the token to complete. */
             static ULONG day_speech_stream = 0;
             static uint64_t day_speech_pending = 0;
+            static bool day_speech_tracking = false;
+            static ISpObjectToken* day_default_voice = nullptr;
+            static std::wstring day_language;
+            static long day_base_rate = 0;
 
             static void day_speech_settle(int32_t how) {
                 if (day_speech_pending != 0) {
                     uint64_t done = day_speech_pending;
                     day_speech_pending = 0;
                     day_speech_stream = 0;
-                    speak_native_complete(done, how);
+                    if (day_speech_tracking) {
+                        if (!how) tracked_native_emit(done, -1);
+                        tracked_native_end(done);
+                    } else {
+                        speak_native_complete(done, how);
+                    }
                 }
             }
 
@@ -290,9 +472,13 @@ day_bridge::bridge! {
                 }
                 SPEVENT ev;
                 ULONG fetched = 0;
-                while (SUCCEEDED(day_speech_voice->GetEvents(1, &ev, &fetched)) && fetched == 1) {
-                    if (ev.eEventId == SPEI_END_INPUT_STREAM && ev.ulStreamNum == day_speech_stream) {
-                        day_speech_settle(1);
+                while (day_speech_voice && SUCCEEDED(day_speech_voice->GetEvents(1, &ev, &fetched)) && fetched == 1) {
+                    if (ev.ulStreamNum == day_speech_stream && day_speech_pending) {
+                        if (ev.eEventId == SPEI_END_INPUT_STREAM) {
+                            day_speech_settle(1);
+                        } else if (ev.eEventId == SPEI_WORD_BOUNDARY && day_speech_tracking) {
+                            tracked_native_emit(day_speech_pending, static_cast<int32_t>(ev.lParam));
+                        }
                     }
                     day_speech_clear_event(&ev);
                 }
@@ -305,8 +491,8 @@ day_bridge::bridge! {
                 if (day_speech_voice) {
                     return day_speech_voice;
                 }
-                HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-                if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+                static thread_local HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) {
                     return nullptr;
                 }
                 if (FAILED(CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_ISpVoice,
@@ -314,41 +500,85 @@ day_bridge::bridge! {
                     day_speech_voice = nullptr;
                     return nullptr;
                 }
-                day_speech_voice->SetNotifyCallbackFunction(day_speech_notify, 0, 0);
-                day_speech_voice->SetInterest(SPFEI(SPEI_END_INPUT_STREAM), SPFEI(SPEI_END_INPUT_STREAM));
+                const ULONGLONG events = SPFEI(SPEI_END_INPUT_STREAM) | SPFEI(SPEI_WORD_BOUNDARY);
+                day_speech_voice->GetRate(&day_base_rate);
+                if (FAILED(day_speech_voice->SetNotifyCallbackFunction(day_speech_notify, 0, 0)) ||
+                    FAILED(day_speech_voice->SetInterest(events, events)) ||
+                    FAILED(day_speech_voice->GetVoice(&day_default_voice))) {
+                    day_speech_voice->Release();
+                    day_speech_voice = nullptr;
+                }
                 return day_speech_voice;
             }
 
-            int32_t speak_native(const char16_t* text, uint64_t done) {
+            static void select_language(ISpVoice* voice, const WCHAR* language) {
+                if (day_language == language) return;
+                ISpObjectToken* selected = nullptr;
+                LCID locale = *language ? LocaleNameToLCID(language, 0) : 0;
+                ISpObjectTokenCategory* category = nullptr;
+                if (locale && SUCCEEDED(CoCreateInstance(CLSID_SpObjectTokenCategory, nullptr, CLSCTX_ALL,
+                    IID_ISpObjectTokenCategory, reinterpret_cast<void**>(&category)))) {
+                    WCHAR filter[32];
+                    swprintf_s(filter, L"Language=%x", static_cast<unsigned>(LANGIDFROMLCID(locale)));
+                    IEnumSpObjectTokens* matches = nullptr;
+                    if (SUCCEEDED(category->SetId(SPCAT_VOICES, FALSE)) &&
+                        SUCCEEDED(category->EnumTokens(filter, nullptr, &matches))) {
+                        matches->Next(1, &selected, nullptr);
+                        matches->Release();
+                    }
+                    category->Release();
+                }
+                if (SUCCEEDED(voice->SetVoice(selected ? selected : day_default_voice))) day_language = language;
+                if (selected) selected->Release();
+            }
+
+            /* SAPI reuses stream numbers after a purge. Events already queued on a
+               retired voice must never look like events for its replacement. */
+            void stop_native(void) {
+                if (!day_speech_pending) return;
+                ISpVoice* old = day_speech_voice;
+                day_speech_voice = nullptr;
+                old->SetNotifySink(nullptr);
+                old->Speak(nullptr, SPF_PURGEBEFORESPEAK, nullptr);
+                old->Release();
+                day_default_voice->Release();
+                day_default_voice = nullptr;
+                day_language.clear();
+                day_speech_settle(0);
+            }
+
+            static int32_t submit_speech(const char16_t* text, const char16_t* language, float rate, uint64_t token, bool tracked) {
+                stop_native();
                 ISpVoice* voice = day_speech_open();
                 if (!voice) {
                     return 1;
                 }
-                /* PURGEBEFORESPEAK drops whatever is still speaking, matching every other arm's
-                   "interrupt and say this", so the utterance it drops ends as stopped. */
-                day_speech_settle(0);
+                select_language(voice, reinterpret_cast<const WCHAR*>(language));
+                long speed = day_base_rate + std::lround(5.0 * std::log2(rate));
+                if (FAILED(voice->SetRate(speed < -10 ? -10 : (speed > 10 ? 10 : speed)))) return 1;
                 ULONG stream = 0;
                 HRESULT hr = voice->Speak(reinterpret_cast<const WCHAR*>(text),
-                                          SPF_ASYNC | SPF_PURGEBEFORESPEAK, &stream);
+                                          SPF_ASYNC | SPF_IS_NOT_XML, &stream);
                 if (FAILED(hr)) {
                     return 1;
                 }
                 day_speech_stream = stream;
-                day_speech_pending = done;
+                day_speech_pending = token;
+                day_speech_tracking = tracked;
                 return 0;
             }
 
+            int32_t speak_native(const char16_t* text, uint64_t done) {
+                return submit_speech(text, u"", 1.0f, done, false);
+            }
+
+            int32_t tracked_native(const char16_t* text, const char16_t* language, float rate, uint64_t emit) {
+                return submit_speech(text, language, rate, emit, true);
+            }
             int32_t engine_ready_native(void) {
                 return day_speech_open() != nullptr ? 0 : 1;
             }
 
-            /* A null utterance with PURGEBEFORESPEAK is SAPI's documented stop. */
-            void stop_native(void) {
-                if (day_speech_voice) {
-                    day_speech_settle(0);
-                    day_speech_voice->Speak(nullptr, SPF_PURGEBEFORESPEAK, nullptr);
-                }
-            }
         "#,
     );
 
@@ -375,90 +605,91 @@ day_bridge::bridge! {
         body = r#"
             private static TextToSpeech engine = null;
             private static boolean ready = false;
-            private static String pendingText = null;
-            private static long pendingDone = 0;
+            private static Request pending;
+            private static Request active;
 
-            private static void say(String text, long done) {
-                if (engine != null) {
-                    engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, Long.toString(done));
+            private static final class Request {
+                final String text, language, key;
+                final float rate;
+                final long token;
+                final boolean tracked;
+                Request(String text, String language, float rate, long token, boolean tracked) {
+                    this.rate = rate;
+                    this.text = text; this.language = language; this.token = token; this.tracked = tracked;
+                    this.key = (tracked ? "range:" : "speech:") + token;
+                }
+                void finish(boolean completed) {
+                    if (tracked) {
+                        if (!completed) tracked_native_emit(token, -1);
+                        tracked_native_end(token);
+                    } else speak_native_complete(token, completed ? 1 : 0);
+                }
+                void fail(String message) {
+                    if (tracked) tracked_native_fail(token, message); else speak_native_fail(token, message);
                 }
             }
 
+            private static synchronized Request take(String id) {
+                if (active == null || !active.key.equals(id)) return null;
+                Request r = active;
+                active = null;
+                return r;
+            }
             private static final UtteranceProgressListener progress = new UtteranceProgressListener() {
-                private long token(String utteranceId) {
-                    try {
-                        return Long.parseLong(utteranceId);
-                    } catch (NumberFormatException e) {
-                        return 0;
-                    }
+                @Override public void onStart(String id) {}
+                @Override public void onRangeStart(String id, int start, int end, int frame) {
+                    Request r = currentRequest(id);
+                    if (r != null && r.tracked) tracked_native_emit(r.token, start);
                 }
-
-                @Override public void onStart(String utteranceId) {}
-
-                @Override public void onDone(String utteranceId) {
-                    speak_native_complete(token(utteranceId), 1);
-                }
-
-                @Override public void onStop(String utteranceId, boolean interrupted) {
-                    speak_native_complete(token(utteranceId), 0);
-                }
-
-                @Override @SuppressWarnings("deprecation") public void onError(String utteranceId) {
-                    speak_native_fail(token(utteranceId), "the engine reported an error");
-                }
-
-                @Override public void onError(String utteranceId, int errorCode) {
-                    speak_native_fail(token(utteranceId), "the engine reported error " + errorCode);
+                @Override public void onDone(String id) { Request r = take(id); if (r != null) r.finish(true); }
+                @Override public void onStop(String id, boolean interrupted) { Request r = take(id); if (r != null) r.finish(false); }
+                @Override @SuppressWarnings("deprecation") public void onError(String id) { onError(id, TextToSpeech.ERROR); }
+                @Override public void onError(String id, int code) {
+                    Request r = take(id); if (r != null) r.fail("speech error " + code);
                 }
             };
+            private static synchronized Request currentRequest(String id) {
+                return active != null && active.key.equals(id) ? active : null;
+            }
 
-            public static void speak_native(String text, long done) {
-                Context ctx = DayRuntime.ctx;
-                if (ctx == null) {
-                    throw new IllegalStateException("no Context");
+            private static void say(Request r) {
+                Locale requested = r.language.isEmpty() ? Locale.getDefault() : Locale.forLanguageTag(r.language);
+                if (engine.setLanguage(requested) < TextToSpeech.LANG_AVAILABLE) engine.setLanguage(Locale.getDefault());
+                if (engine.setSpeechRate(r.rate) == TextToSpeech.ERROR) { r.fail("speech rate rejected"); return; }
+                active = r;
+                if (engine.speak(r.text, TextToSpeech.QUEUE_FLUSH, null, r.key) == TextToSpeech.ERROR && take(r.key) != null) {
+                    r.fail("speech request rejected");
                 }
-                if (engine == null) {
-                    engine = new TextToSpeech(ctx, status -> {
-                        ready = status == TextToSpeech.SUCCESS;
-                        if (ready) {
-                            engine.setLanguage(Locale.getDefault());
-                            engine.setOnUtteranceProgressListener(progress);
-                            if (pendingText != null) {
-                                say(pendingText, pendingDone);
-                                pendingText = null;
-                                pendingDone = 0;
-                            }
-                        } else if (pendingDone != 0) {
-                            speak_native_fail(pendingDone, "the engine failed to initialize");
-                            pendingText = null;
-                            pendingDone = 0;
-                        }
-                    });
-                }
+            }
+            private static synchronized void initialized(int status) {
+                ready = status == TextToSpeech.SUCCESS;
+                Request r = pending; pending = null;
                 if (ready) {
-                    say(text, done);
+                    engine.setOnUtteranceProgressListener(progress);
+                    if (r != null) say(r);
                 } else {
-                    // A second request while the engine is still starting supersedes the first,
-                    // which ends as stopped, the same outcome QUEUE_FLUSH gives once it runs.
-                    if (pendingDone != 0) {
-                        speak_native_complete(pendingDone, 0);
-                    }
-                    pendingText = text;
-                    pendingDone = done;
+                    engine.shutdown(); engine = null;
+                    if (r != null) r.fail("speech initialization failed");
                 }
             }
-
-            public static void stop_native() {
-                if (pendingDone != 0) {
-                    speak_native_complete(pendingDone, 0);
-                    pendingText = null;
-                    pendingDone = 0;
-                }
-                if (engine != null) {
-                    engine.stop();
+            private static synchronized void start(Request r) {
+                if (DayRuntime.ctx == null) throw new IllegalStateException("no Context");
+                stop_native();
+                if (ready) { say(r); return; }
+                pending = r;
+                if (engine == null) {
+                    engine = new TextToSpeech(DayRuntime.ctx.getApplicationContext(), status ->
+                        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> initialized(status)));
                 }
             }
-
+            public static void speak_native(String text, long done) { start(new Request(text, "", 1.0f, done, false)); }
+            public static void tracked_native(String text, String language, float rate, long emit) { start(new Request(text, language, rate, emit, true)); }
+            public static synchronized void stop_native() {
+                Request p = pending, a = active; pending = null; active = null;
+                if (ready && engine != null && a != null) engine.stop();
+                if (p != null) p.finish(false);
+                if (a != null) a.finish(false);
+            }
             public static void engine_ready_native() {
                 if (DayRuntime.ctx == null) {
                     throw new IllegalStateException("no Context");
@@ -475,7 +706,7 @@ day_bridge::bridge! {
     // the arm is `sdk = "hms"`: `day build` stages it only where that SDK is present, and an
     // OpenHarmony-only build reports Unsupported instead of failing to compile the host.
     //
-    // The request id IS the completion token, so the engine's listener completes exactly the
+    // Each request has its own ID, so the engine's listener completes exactly the
     // utterance that ended: `onComplete` finished, `onStop` stopped, `onError` failed. The arm
     // returns nothing (not a promise) so the shim leaves the completion to the listener; an
     // engine that fails to start reports through the token instead.
@@ -484,58 +715,105 @@ day_bridge::bridge! {
         prelude = r#"
             import { textToSpeech } from '@kit.CoreSpeechKit';
             import { BusinessError } from '@kit.BasicServicesKit';
+            import { i18n } from '@kit.LocalizationKit';
         "#,
         body = r#"
-            let dayEngine: textToSpeech.TextToSpeechEngine | undefined = undefined;
-            let dayPending: number = 0;
+            interface SpeechRequest {
+              id: string;
+              token: number;
+              tracked: boolean;
+            }
+            let nextId: number = 0;
+            let current: SpeechRequest | undefined = undefined;
+            let engine: textToSpeech.TextToSpeechEngine | undefined = undefined;
+            let loading: Promise<textToSpeech.TextToSpeechEngine> | undefined = undefined;
+            let engineLanguage: string = '';
 
-            function dayListener(): textToSpeech.SpeakListener {
+            function finish(request: SpeechRequest, completed: boolean): void {
+              if (request.tracked) {
+                if (!completed) tracked_native_emit(request.token, -1);
+                tracked_native_end(request.token);
+              } else {
+                speak_native_complete(request.token, completed ? 1 : 0);
+              }
+            }
+
+            function settle(id: string, completed: boolean): void {
+              const request = current;
+              if (!request || request.id !== id) return;
+              current = undefined;
+              finish(request, completed);
+            }
+
+            function fail(id: string, message: string): void {
+              const request = current;
+              if (!request || request.id !== id) return;
+              current = undefined;
+              if (request.tracked) tracked_native_fail(request.token, message);
+              else speak_native_fail(request.token, message);
+            }
+
+            function listener(): textToSpeech.SpeakListener {
               return {
-                onStart(_requestId: string, _response: textToSpeech.StartResponse): void {},
-                onComplete(requestId: string, _response: textToSpeech.CompleteResponse): void {
-                  const done = Number(requestId);
-                  if (done > 0) { speak_native_complete(done, 1); }
-                },
-                onStop(requestId: string, _response: textToSpeech.StopResponse): void {
-                  const done = Number(requestId);
-                  if (done > 0) { speak_native_complete(done, 0); }
-                },
-                onData(_requestId: string, _audio: ArrayBuffer, _response: textToSpeech.SynthesisResponse): void {},
-                onError(requestId: string, errorCode: number, errorMessage: string): void {
-                  const done = Number(requestId);
-                  if (done > 0) { speak_native_fail(done, `${errorCode}: ${errorMessage}`); }
-                },
+                onStart(_id: string, _response: textToSpeech.StartResponse): void {},
+                onComplete(id: string, _response: textToSpeech.CompleteResponse): void { settle(id, true); },
+                onStop(id: string, _response: textToSpeech.StopResponse): void { settle(id, false); },
+                onError(id: string, code: number, message: string): void { fail(id, code + ': ' + message); },
               };
             }
 
-            function daySay(engine: textToSpeech.TextToSpeechEngine, text: string, done: number): void {
-              engine.stop();
-              dayPending = done;
-              engine.speak(text, { requestId: String(done) });
-            }
-
-            export function speak_native(text: string, done: number): void {
-              if (dayEngine) {
-                daySay(dayEngine, text, done);
-                return;
-              }
-              textToSpeech.createEngine({ language: 'zh-CN', person: 0, online: 1 })
-                .then((engine: textToSpeech.TextToSpeechEngine) => {
-                  engine.setListener(dayListener());
-                  dayEngine = engine;
-                  daySay(engine, text, done);
-                })
-                .catch((err: BusinessError) => {
-                  speak_native_fail(done, `${err.code}: ${err.message}`);
+            function voice(language: string): Promise<textToSpeech.TextToSpeechEngine> {
+              if (loading && language === engineLanguage) return loading;
+              const retired = loading;
+              engine = undefined;
+              if (retired) retired.then((old: textToSpeech.TextToSpeechEngine): void => old.shutdown()).catch((): void => {});
+              engineLanguage = language;
+              const pending = textToSpeech.createEngine({ language: language, person: 0, online: 1 })
+                .then((created: textToSpeech.TextToSpeechEngine): textToSpeech.TextToSpeechEngine => {
+                  created.setListener(listener());
+                  return created;
                 });
+              loading = pending;
+              return pending;
             }
 
             export function stop_native(): void {
-              dayEngine?.stop();
+              const request = current;
+              if (!request) return;
+              current = undefined;
+              try { engine?.stop(); } finally { finish(request, false); }
             }
 
-            // Core Speech Kit is part of the system; the engine is created on first speak.
-            export function engine_ready_native(): void {}
+            function submit(text: string, language: string, rate: number, token: number, tracked: boolean): void {
+              stop_native();
+              const id = String(++nextId);
+              current = { id: id, token: token, tracked: tracked };
+              let pending: Promise<textToSpeech.TextToSpeechEngine>;
+              try {
+                const tag = language || i18n.System.getSystemLanguage();
+                pending = voice(tag === 'en' ? 'en-US' : (tag === 'zh' ? 'zh-CN' : tag));
+              } catch (e) {
+                fail(id, (e as BusinessError).message);
+                return;
+              }
+              pending.then((created: textToSpeech.TextToSpeechEngine) => {
+                if (!current || current.id !== id) return;
+                engine = created;
+                try { created.speak(text, { requestId: id, extraParams: { speed: rate } }); }
+                catch (e) { fail(id, (e as BusinessError).message); }
+              }).catch((err: BusinessError) => {
+                if (loading === pending) loading = undefined;
+                fail(id, err.message);
+              });
+            }
+
+            export function speak_native(text: string, done: number): void { submit(text, '', 1, done, false); }
+            export function tracked_native(text: string, language: string, rate: number, emit: number): void {
+              submit(text, language, rate, emit, true);
+            }
+            export function engine_ready_native(): void {
+              if (!canIUse('SystemCapability.AI.TextToSpeech')) throw new Error('speech engine unavailable');
+            }
         "#,
     );
 
@@ -544,23 +822,45 @@ day_bridge::bridge! {
     // finished, and `error` with `interrupted`/`canceled` when `cancel()` cut it short.
     #[day_bridge::impl(js, platforms = [web])]
     js!(r#"
-        export function speak_native(text, done) {
+        let currentSpeech = null;
+        function submitSpeech(text, language, rate, boundary, finish, fail) {
+            stop_native();
             const utterance = new SpeechSynthesisUtterance(text);
-            utterance.lang = document.documentElement.lang || navigator.language;
-            utterance.onend = () => speak_native_complete(done, 1);
-            utterance.onerror = (e) => {
-                if (e.error === 'interrupted' || e.error === 'canceled') {
-                    speak_native_complete(done, 0);
-                } else {
-                    speak_native_fail(done, e.error);
-                }
+            utterance.rate = rate;
+            utterance.lang = language || document.documentElement.lang || navigator.language;
+            const request = {utterance, finish};
+            currentSpeech = request;
+            utterance.onboundary = e => {
+                if (currentSpeech === request && e.name === 'word') boundary(e.charIndex);
             };
-            speechSynthesis.cancel();
-            speechSynthesis.speak(utterance);
+            const settle = callback => {
+                if (currentSpeech === request) { currentSpeech = null; callback(); }
+            };
+            utterance.onend = () => settle(() => finish(true));
+            utterance.onerror = e => settle(() => {
+                if (e.error === 'interrupted' || e.error === 'canceled') finish(false);
+                else fail(e.error);
+            });
+            try { speechSynthesis.speak(utterance); }
+            catch (error) { settle(() => fail(String(error))); }
         }
-
+        export function speak_native(text, done) {
+            submitSpeech(text, '', 1, () => {}, finished => speak_native_complete(done, finished ? 1 : 0),
+                message => speak_native_fail(done, message));
+        }
+        export function tracked_native(text, language, rate, emit) {
+            submitSpeech(text, language, rate, offset => tracked_native_emit(emit, offset),
+                finished => {
+                    if (!finished) tracked_native_emit(emit, -1);
+                    tracked_native_end(emit);
+                }, message => tracked_native_fail(emit, message));
+        }
         export function stop_native() {
-            speechSynthesis.cancel();
+            const request = currentSpeech;
+            currentSpeech = null;
+            if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
+            // Some engines silently discard a queued utterance before its start event.
+            if (request) request.finish(false);
         }
 
         // Not every browser has the Web Speech API; Firefox on some platforms ships without it.
@@ -597,19 +897,38 @@ day_bridge::bridge! {
         body = r#"
             private let dayQueue = DispatchQueue(label: "dev.daybrite.speech")
 
+            private enum SpeechRequest: Hashable {
+                case simple(UInt64), tracked(UInt64)
+                func finish(_ completed: Bool) {
+                    switch self {
+                    case .simple(let token): speak_native_complete(token, completed ? 1 : 0)
+                    case .tracked(let token):
+                        if !completed { tracked_native_emit(token, -1) }
+                        tracked_native_end(token)
+                    }
+                }
+                func fail() {
+                    switch self {
+                    case .simple(let token): speak_native_fail(token)
+                    case .tracked(let token): tracked_native_fail(token)
+                    }
+                }
+            }
+
             private final class DaySpeechDelegate: NSObject, AVSpeechSynthesizerDelegate {
                 private let lock = NSLock()
                 /// Tokens whose `speak` is queued but not yet handed to the engine.
-                private var waiting: Set<UInt64> = []
+                private var waiting: Set<SpeechRequest> = []
                 /// Tokens of utterances handed to the engine, by utterance.
-                private var pending: [ObjectIdentifier: UInt64] = [:]
+                private var pending: [ObjectIdentifier: SpeechRequest] = [:]
 
                 /// Take every unanswered token out, for the caller to answer outside the lock.
-                private func takeAll() -> [UInt64] {
+                private func replaceAll(with next: SpeechRequest? = nil) -> [SpeechRequest] {
                     lock.lock()
                     defer { lock.unlock() }
                     let all = Array(waiting) + Array(pending.values)
                     waiting.removeAll()
+                    if let next = next { waiting.insert(next) }
                     pending.removeAll()
                     return all
                 }
@@ -617,21 +936,18 @@ day_bridge::bridge! {
                 /// Answer every unanswered token as stopped; a later `didFinish`/`didCancel`, or a
                 /// queued `speak`, for one of them then finds nothing.
                 func stopAll() {
-                    for done in takeAll() {
-                        speak_native_complete(done, 0)
+                    for done in replaceAll() {
+                        done.finish(false)
                     }
                 }
 
                 /// A new request: the ones before it end as stopped, and `done` waits for the queue.
-                func admit(_ done: UInt64) {
-                    stopAll()
-                    lock.lock()
-                    waiting.insert(done)
-                    lock.unlock()
+                func admit(_ done: SpeechRequest) {
+                    for previous in replaceAll(with: done) { previous.finish(false) }
                 }
 
                 /// Move `done` from waiting to `utterance`; `false` when it was answered meanwhile.
-                func claim(_ done: UInt64, for utterance: AVSpeechUtterance) -> Bool {
+                func claim(_ done: SpeechRequest, for utterance: AVSpeechUtterance) -> Bool {
                     lock.lock()
                     defer { lock.unlock() }
                     guard waiting.remove(done) != nil else { return false }
@@ -640,42 +956,52 @@ day_bridge::bridge! {
                 }
 
                 /// Take `done` out of waiting; `false` when it was answered meanwhile.
-                func withdraw(_ done: UInt64) -> Bool {
+                func withdraw(_ done: SpeechRequest) -> Bool {
                     lock.lock()
                     defer { lock.unlock() }
                     return waiting.remove(done) != nil
                 }
 
-                private func take(_ utterance: AVSpeechUtterance) -> UInt64? {
+                var idle: Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return waiting.isEmpty && pending.isEmpty
+                }
+
+                func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                                       didStart utterance: AVSpeechUtterance) {
+                    if idle {
+                        dayQueue.async { if self.idle { synthesizer.stopSpeaking(at: .immediate) } }
+                    }
+                }
+
+                private func take(_ utterance: AVSpeechUtterance) -> SpeechRequest? {
                     lock.lock()
                     defer { lock.unlock() }
                     return pending.removeValue(forKey: ObjectIdentifier(utterance))
                 }
 
-                private func isPending(_ utterance: AVSpeechUtterance) -> Bool {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    return pending[ObjectIdentifier(utterance)] != nil
-                }
-
                 func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
-                                       didStart utterance: AVSpeechUtterance) {
-                    if !isPending(utterance) {
-                        dayQueue.async { synthesizer.stopSpeaking(at: .immediate) }
+                                       willSpeakRangeOfSpeechString range: NSRange, utterance: AVSpeechUtterance) {
+                    lock.lock()
+                    let request = pending[ObjectIdentifier(utterance)]
+                    lock.unlock()
+                    if case .tracked(let token)? = request, let offset = Int32(exactly: range.location) {
+                        tracked_native_emit(token, offset)
                     }
                 }
 
                 func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didFinish utterance: AVSpeechUtterance) {
                     if let done = take(utterance) {
-                        speak_native_complete(done, 1)
+                        done.finish(true)
                     }
                 }
 
                 func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didCancel utterance: AVSpeechUtterance) {
                     if let done = take(utterance) {
-                        speak_native_complete(done, 0)
+                        done.finish(false)
                     }
                 }
             }
@@ -690,7 +1016,9 @@ day_bridge::bridge! {
             // `Ok` once the request is queued. An audio session that cannot be activated is the
             // one failure the engine reports before speaking, and it reaches the caller through
             // the token, since the call has already returned by then.
-            func speak_native(text: String, done: UInt64) throws {
+            func speak_native(text: String, done: UInt64) throws { startSpeech(text, "", 1, .simple(done)) }
+            func tracked_native(text: String, language: String, rate: Float, emit: UInt64) throws { startSpeech(text, language, rate, .tracked(emit)) }
+            private func startSpeech(_ text: String, _ language: String, _ rate: Float, _ done: SpeechRequest) {
                 dayDelegate.admit(done)
                 dayQueue.async {
                     #if os(iOS)
@@ -699,16 +1027,17 @@ day_bridge::bridge! {
                         try AVAudioSession.sharedInstance().setActive(true)
                     } catch {
                         if dayDelegate.withdraw(done) {
-                            speak_native_fail(done)
+                            done.fail()
                         }
                         return
                     }
                     #endif
-                    daySynthesizer.stopSpeaking(at: .immediate)
                     let utterance = AVSpeechUtterance(string: text)
-                    utterance.voice = AVSpeechSynthesisVoice(language: Locale.current.identifier)
+                    utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, AVSpeechUtteranceDefaultSpeechRate * rate))
+                    utterance.voice = AVSpeechSynthesisVoice(language: language.isEmpty ? AVSpeechSynthesisVoice.currentLanguageCode() : language)
                     // Stopped while it waited here: it never reaches the engine.
                     guard dayDelegate.claim(done, for: utterance) else { return }
+                    daySynthesizer.stopSpeaking(at: .immediate)
                     daySynthesizer.speak(utterance)
                 }
             }
@@ -716,7 +1045,7 @@ day_bridge::bridge! {
             func stop_native() {
                 dayDelegate.stopAll()
                 dayQueue.async {
-                    daySynthesizer.stopSpeaking(at: .immediate)
+                    if dayDelegate.idle { daySynthesizer.stopSpeaking(at: .immediate) }
                 }
             }
 
@@ -732,6 +1061,9 @@ day_bridge::bridge! {
     fn speak_native(_text: &str, _done: day_bridge::Done<i32>) -> Result<(), day_bridge::Error> {
         Err(day_bridge::Error::Unsupported)
     }
+
+    #[day_bridge::impl(rust, platforms = [other])]
+    fn tracked_native(_text: &str, _language: &str, _rate: f32, _emit: day_bridge::Emit<i32>) -> Result<(), day_bridge::Error> { Err(day_bridge::Error::Unsupported) }
 
     #[day_bridge::impl(rust, platforms = [other])]
     fn stop_native() {}
@@ -779,6 +1111,21 @@ mod tests {
         support_matches_behavior();
         the_completing_forms_always_answer();
         speaking_is_never_fatal();
+        if super::available() == super::Support::Unsupported {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let events = Arc::clone(&seen);
+            assert_eq!(
+                super::speak_tracked("fixture", "en", move |event| events
+                    .lock()
+                    .unwrap()
+                    .push(event)),
+                Err(super::Error::Unsupported)
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [super::SpeechEvent::End(Err(super::Error::Unsupported))]
+            );
+        }
     }
 
     /// Speaking must never be fatal, whatever the host has: on a target with no arm this is the
